@@ -4,8 +4,58 @@ import { useRouter } from 'vue-router';
 import { useDataStore } from '../stores/dataStore';
 import { CheckCircle2, RotateCcw, PenTool, LayoutTemplate, ArrowRight } from 'lucide-vue-next';
 // 引入重采样工具
-import { resamplePath } from "../utils/sampling";
+import { Capacitor } from '@capacitor/core';
+import { Filesystem, Directory, Encoding } from '@capacitor/filesystem';
 
+// 🌟 核心：跨平台静默保存函数
+const saveFileSilent = async (fileName: string, data: string, isImage: boolean = false) => {
+  if (Capacitor.isNativePlatform()) {
+    try {
+      // 1. 先检查并请求存储权限 (第一次弹窗同意后，以后就不会再弹了)
+      let perm = await Filesystem.checkPermissions();
+      if (perm.publicStorage !== 'granted') {
+        perm = await Filesystem.requestPermissions();
+      }
+      if (perm.publicStorage !== 'granted') {
+        return console.error('没有存储权限，无法保存文件');
+      }
+
+      // 2. 存入平板的 "文档/PsySketch_Data" 文件夹
+      // recursive: true 会自动帮您创建这个文件夹，绝不会报错
+      const filePath = `PsySketch_Data/${fileName}`;
+
+      const writeOptions: any = {
+        path: filePath,
+        data: data,
+        directory: Directory.Documents,
+        recursive: true
+      };
+
+      // 只有非图片文件（如 CSV/JSON）才需要指定 UTF8 编码
+      if (!isImage) {
+        writeOptions.encoding = Encoding.UTF8;
+      }
+
+      await Filesystem.writeFile(writeOptions);
+      console.log(`✅ 已静默保存至平板: Documents/${filePath}`);
+
+    } catch (error) {
+      console.error('保存到平板失败:', error);
+    }
+  } else {
+    // === 这里保留您原本的 PC 网页端下载逻辑 ===
+    // (电脑上依然保持原样，方便您调试)
+    const blobData = isImage
+      ? Uint8Array.from(atob(data), c => c.charCodeAt(0)) // Base64 转 Blob
+      : '\uFEFF' + data; // CSV 加 BOM 头防乱码
+
+    const blob = new Blob([blobData], { type: isImage ? 'image/png' : 'text/csv;charset=utf-8;' });
+    const link = document.createElement('a');
+    link.href = URL.createObjectURL(blob);
+    link.download = fileName;
+    link.click();
+  }
+};
 
 const router = useRouter();
 const store = useDataStore();
@@ -217,52 +267,56 @@ const clearCanvas = () => {
   drawTemplateBase();
 };
 
-// --- 找到你现有的 nextTask 函数，修改如下 ---
 const nextTask = async () => {
   if (points.value.length < 5) {
     return alert('请先完成书写/绘图再继续');
   }
 
-  // ===== 🌟 新增：保存当前画布为 PNG 图像 =====
+  // ===== 1. 保存截图 (.png) =====
   if (canvasRef.value && currentTask.value) {
-    // 将画布内容转换为 Base64 图像数据
     const dataURL = canvasRef.value.toDataURL('image/png');
-    
-    // 自动触发下载（仅供测试用，之后可以改为传给后端或存入 Store）
-    const link = document.createElement('a');
-    link.download = `Subject_${store.subjectId}_Task_${currentTask.value.id}.png`;
-    link.href = dataURL;
-    link.click(); 
-  }
-  // ==========================================
+    const base64Data = dataURL.split(',')[1] || '';
+    const imgName = `Subject_${store.subjectId}_Task_${currentTask.value.id}.png`;
 
-  // 2. 保存时序数据
+    await saveFileSilent(imgName, base64Data, true);
+  }
+
+  // ===== 2. 直接保存原始数据 (.csv) =====
   if (currentTask.value) {
     try {
-      const cleanPoints = resamplePath(points.value, 100);
-      store.saveDrawing(currentTask.value.id, cleanPoints);
+      // 🌟 直接使用采集到的原始数据，不再经过 100Hz 过滤
+      const rawPoints = points.value;
+
+      // 存入前端 Store
+      store.saveDrawing(currentTask.value.id as string, rawPoints);
+
+      // 将当前题目的原始数据转为 CSV 格式并静默保存到平板
+      if (rawPoints.length > 0) {
+        let csvString = 'SubjectID,TaskName,Timestamp(ms),X,Y,Pressure,Tilt,Status\n';
+        rawPoints.forEach(p => {
+          csvString += `${store.subjectId},${currentTask.value!.id},${p.t},${p.x},${p.y},${p.p},${p.tilt},${p.status}\n`;
+        });
+
+        const csvName = `Subject_${store.subjectId}_Task_${currentTask.value.id}.csv`;
+        await saveFileSilent(csvName, csvString, false);
+      }
+
     } catch (e) {
-      console.error('保存失败:', e);
+      console.error('保存数据失败:', e);
     }
   }
 
-  // 3. 清空画布 (必须在截图之后！)
+  // ===== 3. 清空画布 =====
+  if (ctx && canvasRef.value) {
+    ctx.clearRect(0, 0, canvasRef.value.width, canvasRef.value.height);
+  }
   points.value = [];
 
-  // ... 后面正常的跳转逻辑保持不变 ...
-
-  // 3. 清空画布
-  points.value = [];
-
-  // 4. 跳转逻辑 (使用本地定义的 tasks 数组长度来判断)
+  // ===== 4. 任务跳转 =====
   if (currentTaskIndex.value < tasks.length - 1) {
-    // 还有下一题
     currentTaskIndex.value++;
+    nextTick(() => drawTemplateBase());
   } else {
-    // 已经是最后一题
-    if (store.exportAllData) {
-        store.exportAllData();
-    }
     alert('所有任务已完成！');
     router.push('/');
   }
